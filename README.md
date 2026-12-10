@@ -123,6 +123,8 @@ The workflow publishes with the built-in `GITHUB_TOKEN`, so it needs no extra se
 
 `AE_MCP_TRANSPORT=bridge|osascript|auto` (default `auto`) chooses the transport. `AE_MCP_PORT` changes the port. Set it for both AE and the server.
 
+The bridge only talks to clients that know its token. Each time After Effects starts, the bridge writes a new token to `~/Library/Application Support/AE MCP/bridge-<port>.token`, which only your user can read. The server and the panel read it from there. `AE_MCP_TOKEN_FILE` moves the file; set it for both AE and the server.
+
 See `ARCHITECTURE.md` for the protocol and how to add an op.
 
 ## Design systems

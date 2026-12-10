@@ -2,7 +2,7 @@
 
 Lets Claude Code read and edit the active After Effects comp. Three parts:
 
-- `aegp/` — AE MCP Bridge, a native AEGP plugin (C++, After Effects SDK). Socket server on `127.0.0.1:7391`, runs ExtendScript on AE's main thread.
+- `aegp/` — AE MCP Bridge, a native AEGP plugin (C++, After Effects SDK). Socket server on `127.0.0.1:7391`, runs ExtendScript on AE's main thread. Clients must send the token from `~/Library/Application Support/AE MCP/` in their first line, `hello`.
 - `mcp/` — the MCP server (`server.js` protocol and bridge connection, `tools.js` hot-reloadable tools).
 - `panel/` — the CEP status panel, extension `com.ae.tools.mcp` (`CSXS/manifest.xml`).
 

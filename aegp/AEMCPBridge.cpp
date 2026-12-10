@@ -14,13 +14,19 @@
  *
  * Protocol: one JSON object per line, both ways. Requests carry an `id` that the reply echoes.
  *
- *   {"id":1,"type":"hello","client":"mcp","pid":123,"info":"..."}   name this connection
+ *   {"id":1,"type":"hello","token":"...","client":"mcp","pid":123}  authenticate, name this connection
  *   {"id":2,"type":"eval","script":"...","label":"ae_get_context"}   run on the main thread
  *   {"id":3,"type":"status"}                                          bridge + client snapshot
  *   {"id":4,"type":"setEnabled","enabled":false}                      pause / resume evals
  *   {"id":5,"type":"broadcast","event":"reload"}                      relay an event to the others
  *
  * Events pushed to clients: {"type":"event","event":"...","from":"panel"}.
+ *
+ * Authentication: once it is listening, the bridge writes a random token to a file only this user
+ * can read (TokenFilePath). A connection's first line must be a hello carrying that token; any
+ * other first line closes the connection, and nothing after it is read. That shuts out web pages
+ * (a browser's POST to 127.0.0.1 starts with HTTP header lines, and it cannot read the file) and
+ * other users' processes.
  *
  * Only AEGP_CauseIdleRoutinesToBeCalled is touched off the main thread — the SDK documents it as
  * the one thread-safe call. Everything else AE-side happens in IdleHook.
@@ -36,7 +42,9 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -54,9 +62,12 @@
 
 extern "C" DllExport AEGP_PluginInitFuncPrototype EntryPointFunc;
 
-#define BRIDGE_VERSION "1.0.0"
+#define BRIDGE_VERSION "1.1.0"
 #define DEFAULT_PORT 7391
 #define MAX_LINE (64 * 1024 * 1024)
+#define MAX_HELLO_LINE 4096  // longest first line accepted before a client has authenticated
+#define HELLO_TIMEOUT_MS 5000 // a connection that hasn't authenticated by then is closed
+#define TOKEN_BYTES 32
 #define ACTIVITY_MAX 40
 
 static AEGP_PluginID S_my_id = 0L;
@@ -224,6 +235,7 @@ static double NowMs()
 struct Client {
 	int fd;
 	int id;
+	bool authed; // sent a hello with the right token; nothing else is accepted before that
 	std::string inbuf, outbuf;
 	std::string name, info;
 	long pid;
@@ -262,6 +274,9 @@ static double S_startedAt = 0, S_lastEvalAt = 0;
 static std::atomic<bool> S_enabled(true);
 static std::atomic<bool> S_running(false);
 static int S_port = DEFAULT_PORT;
+static std::string S_token;     // network thread only
+static std::string S_tokenFile; // set at load, before the network thread starts
+static bool S_tokenWritten = false;
 static int S_wake[2] = {-1, -1};
 static std::thread S_thread;
 
@@ -358,6 +373,72 @@ static A_Err IdleHook(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long *max_sleepPL)
 	return A_Err_NONE;
 }
 
+/* ---------------------------------------------------------------- token */
+
+/** AE_MCP_TOKEN_FILE, else ~/Library/Application Support/AE MCP/bridge-<port>.token. */
+static std::string TokenFilePath()
+{
+	const char *override = getenv("AE_MCP_TOKEN_FILE");
+	if (override && *override) return override;
+	const char *home = getenv("HOME");
+	if (!home || !*home) {
+		struct passwd *pw = getpwuid(getuid());
+		home = pw ? pw->pw_dir : NULL;
+	}
+	if (!home) return "";
+	return std::string(home) + "/Library/Application Support/AE MCP/bridge-" + std::to_string(S_port) + ".token";
+}
+
+static std::string NewToken()
+{
+	unsigned char bytes[TOKEN_BYTES];
+	arc4random_buf(bytes, sizeof bytes);
+	static const char hex[] = "0123456789abcdef";
+	std::string out;
+	for (size_t i = 0; i < sizeof bytes; i++) {
+		out += hex[bytes[i] >> 4];
+		out += hex[bytes[i] & 15];
+	}
+	return out;
+}
+
+/** Writes the token readable by this user only. Returns an error message, or "" on success. */
+static std::string WriteTokenFile(const std::string &path, const std::string &token)
+{
+	if (path.empty()) return "No home folder to keep the token in";
+	size_t slash = path.rfind('/');
+	if (slash == std::string::npos || slash == 0) return "Bad token file path " + path;
+	std::string dir = path.substr(0, slash);
+	if (!getenv("AE_MCP_TOKEN_FILE")) {
+		// Our own folder: create it, and keep it private even if it already existed.
+		if (mkdir(dir.c_str(), 0700) != 0 && errno != EEXIST) return "Could not create " + dir + " (" + strerror(errno) + ")";
+		chmod(dir.c_str(), 0700);
+	}
+	// Write a fresh file and rename it into place, so a planted file or symlink is never written through.
+	std::string tmp = path + ".tmp" + std::to_string((long)getpid());
+	unlink(tmp.c_str());
+	int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+	if (fd < 0) return "Could not write " + tmp + " (" + strerror(errno) + ")";
+	std::string line = token + "\n";
+	bool ok = fchmod(fd, 0600) == 0 && write(fd, line.data(), line.size()) == (ssize_t)line.size();
+	ok = close(fd) == 0 && ok;
+	if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+		std::string err = strerror(errno);
+		unlink(tmp.c_str());
+		return "Could not write " + path + " (" + err + ")";
+	}
+	return "";
+}
+
+/** Constant-time comparison against S_token. */
+static bool TokenMatches(const std::string &given)
+{
+	if (S_token.empty() || given.size() != S_token.size()) return false;
+	unsigned char diff = 0;
+	for (size_t i = 0; i < given.size(); i++) diff |= (unsigned char)(given[i] ^ S_token[i]);
+	return diff == 0;
+}
+
 /* ---------------------------------------------------------------- network thread */
 
 /** Caller holds S_lock. */
@@ -406,15 +487,30 @@ static void QueueTo(Client &c, const std::string &line)
 	c.outbuf += "\n";
 }
 
-static void HandleLine(Client &client, const std::string &line)
+/** Returns false when the connection must be closed; no further line from it is read. */
+static bool HandleLine(Client &client, const std::string &line)
 {
 	Fields f, raw;
 	if (!ParseObject(line, f, raw)) {
+		if (!client.authed) return false; // e.g. "POST / HTTP/1.1": not a bridge client
 		QueueTo(client, "{\"id\":null,\"ok\":false,\"error\":\"Unparseable request\"}");
-		return;
+		return true;
 	}
 	std::string id = raw.count("id") ? raw["id"] : "null";
 	const std::string type = f["type"];
+
+	if (!client.authed) {
+		if (type != "hello") {
+			QueueTo(client, "{\"id\":" + id + ",\"ok\":false,\"auth\":true,\"error\":\"Send hello with the bridge token first.\"}");
+			return false;
+		}
+		if (!TokenMatches(f["token"])) {
+			QueueTo(client, "{\"id\":" + id + ",\"ok\":false,\"auth\":true,\"error\":" +
+				Q("The bridge refused this client's token. The token is in " + S_tokenFile + ".") + "}");
+			return false;
+		}
+		client.authed = true;
+	}
 	client.lastSeen = NowMs();
 
 	if (type == "hello") {
@@ -430,7 +526,7 @@ static void HandleLine(Client &client, const std::string &line)
 	} else if (type == "eval") {
 		if (!S_enabled) {
 			QueueTo(client, "{\"id\":" + id + ",\"ok\":false,\"paused\":true,\"error\":\"The AE MCP bridge is paused. Resume it from Window > Extensions > AE MCP.\"}");
-			return;
+			return true;
 		}
 		S_jobs.push_back(Job{client.id, id, f["script"], f["label"], client.name, NowMs()});
 		if (S_util) S_util->AEGP_CauseIdleRoutinesToBeCalled();
@@ -456,6 +552,7 @@ static void HandleLine(Client &client, const std::string &line)
 	} else {
 		QueueTo(client, "{\"id\":" + id + ",\"ok\":false,\"error\":" + Q("Unknown request type: " + type) + "}");
 	}
+	return true;
 }
 
 static void Serve(int listenFd)
@@ -502,6 +599,7 @@ static void Serve(int listenFd)
 				Client c;
 				c.fd = fd;
 				c.id = nextId++;
+				c.authed = false;
 				c.pid = 0;
 				c.evals = 0;
 				c.connectedAt = c.lastSeen = NowMs();
@@ -523,6 +621,8 @@ static void Serve(int listenFd)
 						Client &c = S_clients[cid];
 						c.inbuf.append(buf, (size_t)n);
 						if (c.inbuf.size() > MAX_LINE) { drop = true; break; }
+						// Before authenticating, a first line longer than a hello isn't a bridge client.
+						if (!c.authed && c.inbuf.size() > MAX_HELLO_LINE && c.inbuf.find('\n') > MAX_HELLO_LINE) { drop = true; break; }
 						continue;
 					}
 					if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) drop = true;
@@ -532,12 +632,19 @@ static void Serve(int listenFd)
 					std::lock_guard<std::mutex> g(S_lock);
 					Client &c = S_clients[cid];
 					size_t nl;
-					while ((nl = c.inbuf.find('\n')) != std::string::npos) {
+					// Stop at the first refused line: a browser sends its headers and body in one read.
+					while (!drop && (nl = c.inbuf.find('\n')) != std::string::npos) {
 						std::string line = c.inbuf.substr(0, nl);
 						c.inbuf.erase(0, nl + 1);
-						if (!line.empty()) HandleLine(c, line);
+						if (!line.empty() && !HandleLine(c, line)) drop = true;
 					}
 				}
+			}
+
+			if (!drop) {
+				std::lock_guard<std::mutex> g(S_lock);
+				const Client &c = S_clients[cid];
+				if (!c.authed && NowMs() - c.connectedAt > HELLO_TIMEOUT_MS) drop = true;
 			}
 
 			if (!drop) {
@@ -554,7 +661,12 @@ static void Serve(int listenFd)
 
 			if (drop) {
 				std::lock_guard<std::mutex> g(S_lock);
-				close(S_clients[cid].fd);
+				Client &c = S_clients[cid];
+				if (!c.outbuf.empty()) {
+					ssize_t n = write(c.fd, c.outbuf.data(), c.outbuf.size()); // best effort: say why
+					(void)n;
+				}
+				close(c.fd);
 				S_clients.erase(cid);
 			}
 		}
@@ -583,9 +695,24 @@ static void NetworkThread()
 		if (fd >= 0) close(fd);
 		return;
 	}
+
+	// Only after the port is ours: a second After Effects that can't bind must not replace the
+	// token the first one's clients are using.
+	S_token = NewToken();
+	std::string tokenError = WriteTokenFile(S_tokenFile, S_token);
+	if (!tokenError.empty()) {
+		std::lock_guard<std::mutex> g(S_lock);
+		S_listenError = tokenError + ". The bridge stays closed without its token.";
+		close(fd);
+		return;
+	}
+	S_tokenWritten = true;
+
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 	Serve(fd);
 	close(fd);
+	if (S_tokenWritten) unlink(S_tokenFile.c_str());
+	S_tokenWritten = false;
 }
 
 /* ---------------------------------------------------------------- lifecycle */
@@ -620,6 +747,7 @@ A_Err EntryPointFunc(
 
 	const char *port = getenv("AE_MCP_PORT");
 	if (port && atoi(port) > 0) S_port = atoi(port);
+	S_tokenFile = TokenFilePath();
 	S_startedAt = NowMs();
 
 	ERR(sP->AcquireSuite(kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6, (const void **)&S_util));

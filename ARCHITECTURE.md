@@ -4,7 +4,7 @@ Claude Code edits the active After Effects comp through an MCP server. The serve
 
 ```
  claude (session A) ─stdio─▶ mcp/server.js ─┐
- claude (session B) ─stdio─▶ mcp/server.js ─┤  tcp 127.0.0.1:7391, one JSON object per line
+ claude (session B) ─stdio─▶ mcp/server.js ─┤  tcp 127.0.0.1:7391, one JSON object per line, token in hello
  AE MCP panel (CEP)  ───────────────────────┤
                                             ▼
                 ┌──────────── After Effects ─────────────────────────┐
@@ -78,9 +78,19 @@ This tool covers what the vocabulary can't express: text layers, shapes, effects
 
 Each message is one JSON object per line. Every request has an `id`, and the reply echoes that `id` along with `ok`.
 
+**Authentication.** Once the bridge has the port, it writes 32 random bytes, hex-encoded, to `~/Library/Application Support/AE MCP/bridge-<port>.token`. The folder is mode 0700 and the file 0600. The token changes every time AE starts, and the file is deleted when AE quits. A second AE that can't get the port leaves the file alone. The first line on every connection must be a `hello` with that `token`, compared in constant time. Until then:
+
+- A first line that isn't JSON closes the connection with no reply. A browser's request starts with `POST / HTTP/1.1`, so it never gets further.
+- JSON that isn't a `hello`, or a `hello` with the wrong or no token, gets one reply with `auth: true` and the connection is closed.
+- Nothing after a refused line is read, even if it came in the same packet.
+- A first line over 4 KB, or no `hello` within 5 s, also closes the connection.
+- Every request type is refused, `status` and `setEnabled` included.
+
+`AE_MCP_TOKEN_FILE` moves the file, for both sides. The test harness uses it to keep away from the real one.
+
 | `type` | Fields | Reply |
 |---|---|---|
-| `hello` | `client` (`mcp` / `panel`), `pid`, `info` | `version`, `enabled` |
+| `hello` | `token`, `client` (`mcp` / `panel`), `pid`, `info` | `version`, `enabled`. Must be the first line; see above |
 | `eval` | `script`, `label` | `result`, `error`, `ms`. Refused with `paused: true` while paused |
 | `status` | — | `status`: version, port, pid, enabled, counters, `running`, `clients[]`, `activity[]` (the last 40 evals) |
 | `setEnabled` | `enabled` | Sends the other clients a `paused` or `resumed` event |
@@ -89,7 +99,7 @@ Each message is one JSON object per line. Every request has an `id`, and the rep
 
 **Threading.** The network thread never calls AE. An `eval` goes onto a mutex-guarded queue, and then `AEGP_CauseIdleRoutinesToBeCalled` wakes AE. That is the one call the SDK documents as thread-safe, and its suite pointer is acquired on the main thread when the plugin loads. `IdleHook` runs one job per idle call. If more jobs are waiting it sets `max_sleep` to 0, then hands the reply back through a self-pipe. Calls from different sessions are therefore serialized in AE as well.
 
-**Clients.** `shared/bridge-client.js` keeps one connection open. If the connection drops it retries every 3 s, and any connection not accepted within 2 s is treated as not the bridge. Because every Claude Code session stays connected, the bridge's client list doubles as the panel's view of which sessions are alive. `AE_MCP_PORT` changes the port, and it has to be set for both AE and the server.
+**Clients.** `shared/bridge-client.js` keeps one connection open. If the connection drops it retries every 3 s, and any connection not accepted within 2 s is treated as not the bridge. Because every Claude Code session stays connected, the bridge's client list doubles as the panel's view of which sessions are alive. The client reads the token file again on every connect, so it picks up the new token after AE restarts. If the bridge refuses the token, the client emits `authError`, and the panel and `ae_status` show the reason instead of "not reachable". `AE_MCP_PORT` changes the port, and it has to be set for both AE and the server.
 
 ## The panel
 
@@ -152,4 +162,4 @@ The op tools keep several guarantees:
 These hold for every tool:
 
 - **Kill switch.** **Pause** in the panel refuses every bridge eval, `ae_run_script` included.
-- **Loopback only.** The socket binds to `127.0.0.1`. Anything on the machine that can open a local socket can run ExtendScript while the bridge is enabled, which is another reason for **Pause**.
+- **Loopback only, token required.** The socket binds to `127.0.0.1`, and a connection can do nothing until it sends the token (see **Authentication**). Web pages can't read the token file, and neither can other users' processes. Programs running as you can read it. That is a known limit, out of scope here, because such a program can already read and change your files and projects.

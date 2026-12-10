@@ -6,21 +6,45 @@
  * Client for the AE MCP Bridge AEGP plugin (aegp/AEMCPBridge.cpp), shared by mcp/server.js and
  * the CEP panel. One JSON object per line over 127.0.0.1:<port>; replies echo the request id.
  *
+ * The first line is a hello carrying the token the bridge wrote to tokenFile() when it started.
+ * The token changes with every After Effects launch, so it is read again on every connect.
+ *
  * Keeps one connection open and reconnects on its own, so the bridge's client list doubles as
  * the "which MCP sessions are alive" view in the panel.
  *
  * Plain CommonJS, no dependencies — it has to load in CEP's Node as well as Claude Code's.
  */
+var fs = require('fs');
 var net = require('net');
+var os = require('os');
+var path = require('path');
 var EventEmitter = require('events').EventEmitter;
 
 var DEFAULT_PORT = 7391;
+
+/** Where the bridge listening on `port` keeps its token. AE_MCP_TOKEN_FILE overrides it, for both. */
+function tokenFile(port) {
+  if (process.env.AE_MCP_TOKEN_FILE) return process.env.AE_MCP_TOKEN_FILE;
+  return path.join(os.homedir(), 'Library', 'Application Support', 'AE MCP',
+    'bridge-' + (port || DEFAULT_PORT) + '.token');
+}
+
+function readToken(file) {
+  try {
+    return fs.readFileSync(file, 'utf8').trim() || null;
+  } catch (e) {
+    return null;
+  }
+}
 
 function BridgeClient(options) {
   EventEmitter.call(this);
   options = options || {};
   this.port = Number(options.port || process.env.AE_MCP_PORT || DEFAULT_PORT);
   this.hello = options.hello || { client: 'unknown' };
+  this.tokenFile = options.tokenFile || tokenFile(this.port);
+  // Why the last hello was refused, for status messages. Cleared once a hello succeeds.
+  this.lastError = null;
   this.retryMs = options.retryMs || 3000;
   this.socket = null;
   this.connected = false;
@@ -48,11 +72,24 @@ BridgeClient.prototype.connect = function () {
   socket.on('connect', function () {
     socket.setTimeout(0);
     self.connected = true;
-    self.request('hello', self.hello, 5000).then(function (reply) {
+    var token = readToken(self.tokenFile);
+    var hello = {};
+    Object.keys(self.hello).forEach(function (k) { hello[k] = self.hello[k]; });
+    if (token) hello.token = token;
+    self.request('hello', hello, 5000).then(function (reply) {
+      self.lastError = null;
       self.bridgeVersion = reply.version;
       self.enabled = reply.enabled !== false;
       self.emit('connect', reply);
-    }, function () { /* the close handler reports it */ });
+    }, function (err) {
+      if (!err.auth) return; // the close handler reports it
+      self.lastError = token
+        ? 'The AE MCP Bridge refused the token in ' + self.tokenFile + '. Restart After Effects, and check ' +
+          'that it and Claude Code run as the same user.'
+        : 'The AE MCP Bridge is running, but its token file ' + self.tokenFile + ' is missing or ' +
+          'unreadable. Restart After Effects.';
+      self.emit('authError', self.lastError);
+    });
   });
   socket.on('data', function (chunk) {
     self.buffer += chunk;
@@ -75,6 +112,7 @@ BridgeClient.prototype.connect = function () {
       pending[id].reject(new Error('Lost the connection to the AE MCP Bridge.'));
     });
     if (was) self.emit('disconnect');
+    else self.lastError = null; // nothing is listening any more, so a refused token is old news
     if (!self.closed) {
       clearTimeout(self.retryTimer);
       self.retryTimer = setTimeout(function () { self.connect(); }, self.retryMs);
@@ -99,6 +137,7 @@ BridgeClient.prototype._receive = function (line) {
   else {
     var err = new Error(message.error || 'The bridge refused the request.');
     err.paused = !!message.paused;
+    err.auth = !!message.auth;
     waiter.reject(err);
   }
 };
@@ -164,4 +203,4 @@ BridgeClient.prototype.close = function () {
   if (this.socket) this.socket.destroy();
 };
 
-module.exports = { BridgeClient: BridgeClient, DEFAULT_PORT: DEFAULT_PORT };
+module.exports = { BridgeClient: BridgeClient, DEFAULT_PORT: DEFAULT_PORT, tokenFile: tokenFile };

@@ -112,8 +112,8 @@ function createTools({ bridge }) {
       lastTransport = 'bridge';
       raw = await bridge.evalScript(engineSource() + '\n' + expression, label);
     } else if (mode === 'bridge') {
-      throw new Error('The AE MCP Bridge is not reachable on 127.0.0.1:' + bridge.port + '. Is After ' +
-        'Effects open, with the plugin installed (Window > Extensions > AE MCP)?');
+      throw new Error(bridge.lastError || ('The AE MCP Bridge is not reachable on 127.0.0.1:' + bridge.port +
+        '. Is After Effects open, with the plugin installed (Window > Extensions > AE MCP)?'));
     } else {
       lastTransport = 'osascript';
       raw = await evalViaOsascript(expression);
@@ -252,7 +252,7 @@ function createTools({ bridge }) {
   async function status() {
     const lines = ['Transport mode: ' + mode + (lastTransport ? ' (last call used ' + lastTransport + ')' : '')];
     if (!(await bridge.ready(1500))) {
-      lines.push('AE MCP Bridge: not reachable on 127.0.0.1:' + bridge.port +
+      lines.push((bridge.lastError || 'AE MCP Bridge: not reachable on 127.0.0.1:' + bridge.port) +
         (mode === 'bridge' ? '' : ' — calls fall back to osascript.'));
       return lines.join('\n');
     }

@@ -153,6 +153,8 @@ function renderOffline() {
     hint.innerHTML = 'The <b>AE MCP Bridge</b> plugin is not installed. In <code>ae-mcp</code> run ' +
       '<code>npm run install-aegp</code>, then restart After Effects. Until then, Claude Code falls back ' +
       'to AppleScript.';
+  } else if (bridge.lastError) {
+    hint.textContent = bridge.lastError;
   } else {
     hint.innerHTML = 'The plugin is installed (' + where[0] + ') but nothing answers on 127.0.0.1:' +
       bridge.port + '. Restart After Effects so it loads the plugin. If another After Effects instance ' +
@@ -271,6 +273,7 @@ function connect() {
   bridge = new BridgeClient({ hello: { client: 'panel', pid: 0, info: 'AE MCP panel' }, retryMs: 2000 });
   bridge.on('connect', poll);
   bridge.on('disconnect', renderOffline);
+  bridge.on('authError', renderOffline);
   bridge.connect();
 }
 
